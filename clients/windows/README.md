@@ -43,6 +43,21 @@ session:
 $env:CARGO_TARGET_DIR = "C:\ft"
 ```
 
+## The tray app
+
+`freefall-tray` (Start menu: "Freefall (tray)") puts Freefall in the
+notification area, like the Mac menu bar app: a task window (task, mode,
+Private app, Run and Stop, a log) and Settings (the planner as
+`vendor:model`, and its API key, kept in Windows Credential Manager under
+`Freefall/<KEY_ENV>`, never in a file). It starts one brain with an owner
+token and runs each task with `freefall-windows` next to it, so consent,
+the disclosure, Private mode, Esc twice and the owner proof are the client's.
+Before a task it runs a connection check and asks, in a dialog, with the
+hosted services the brain named. Drive is not offered. Plain Win32 through
+the pinned `windows` crate; decisions in `src/tray.rs`. From a source
+checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
+(`scripts\windows\dev.ps1 setup`, then `.venv\Scripts\python.exe`).
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |

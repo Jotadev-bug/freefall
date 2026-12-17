@@ -9,13 +9,41 @@
 
 use std::path::{Path, PathBuf};
 
-/// The modes the task window offers, in its order. Drive is not offered:
-/// the client refuses it until it has a consent UI (core runner TODO).
-pub const MODES: [(&str, &str); 3] = [
+/// The modes the task window offers, in its order. Drive asks first, in a
+/// dialog of its own, every time.
+pub const MODES: [(&str, &str); 4] = [
     ("Dry-run: plan and show, touch nothing", "dry-run"),
     ("Background: act in the Private app only", "background"),
     ("Guide: point, you click", "guide"),
+    ("Drive: real clicks and keys (asks first)", "drive"),
 ];
+
+/// How a task is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Typed in the task field.
+    Text,
+    /// Push to talk: the microphone until the user presses Talk again.
+    Talk,
+    /// Live: screen and microphone stream to the Live model until stopped.
+    Live,
+}
+
+/// One request from the task window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub kind: Kind,
+    pub task: String,
+    pub mode: String,
+    pub private: String,
+    /// Live only: the Live model (empty: the brain's default) and whether it speaks.
+    pub live_provider: String,
+    pub speak: bool,
+}
+
+/// How long a run may last: a typed or spoken task, or a Live session.
+pub const TASK_SECONDS: u32 = 300;
+pub const LIVE_SECONDS: u32 = 1800;
 
 /// Where a planner's key lives, for the vendors the Settings window can
 /// store a key for (as the brain's DEFAULT_KEY_ENVS, first name).
@@ -34,8 +62,19 @@ pub fn key_env(provider: &str) -> Option<&'static str> {
     })
 }
 
+/// Where a Live model's key lives (the brain's LIVE_VENDORS).
+pub fn live_key_env(spec: &str) -> Option<&'static str> {
+    let vendor = spec.split(':').next()?.trim().to_ascii_lowercase();
+    Some(match vendor.as_str() {
+        "gemini-live" | "gemini" | "gemini-duplex" => "GEMINI_API_KEY",
+        "openai-realtime" | "realtime" | "openai" => "OPENAI_API_KEY",
+        "qwen" | "qwen-omni" | "dashscope" => "DASHSCOPE_API_KEY",
+        _ => return None,
+    })
+}
+
 /// Every key the tray may have stored, so the brain gets them all.
-pub const KEY_ENVS: [&str; 8] = [
+pub const KEY_ENVS: [&str; 9] = [
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
@@ -44,6 +83,7 @@ pub const KEY_ENVS: [&str; 8] = [
     "AI_GATEWAY_API_KEY",
     "OPENAI_COMPATIBLE_API_KEY",
     "OLLAMA_API_KEY",
+    "DASHSCOPE_API_KEY",
 ];
 
 /// The Credential Manager entry for one key (a generic credential of the
@@ -69,34 +109,78 @@ pub fn check_provider(spec: &str) -> Result<String, String> {
     }
 }
 
-/// The client's arguments for one task. `yes`: the user accepted the
-/// recipients in the tray's own dialog.
-pub fn client_args(brain: &str, task: &str, mode: &str, private: &str, yes: bool) -> Result<Vec<String>, String> {
-    let task = task.trim();
-    if task.is_empty() {
-        return Err("Type what Freefall should do first.".into());
+/// The client's arguments for one request, once the user said yes to the
+/// recipients (and to Drive, for a Drive request) in the tray's dialogs:
+/// `--yes` and `--drive-consent` carry those answers. Confirmations are
+/// always asked (`--confirm ask`): the tray shows each one.
+pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
+    let task = r.task.trim();
+    if r.kind == Kind::Text && task.is_empty() {
+        return Err("Type what Freefall should do first, or press Talk and say it.".into());
     }
-    let private = private.trim();
-    if mode == "background" && private.is_empty() {
+    let private = r.private.trim();
+    if r.mode == "background" && private.is_empty() {
         return Err(
             "Background mode acts in one app only: name it under \"Only this app\" (for example notepad).".into(),
         );
     }
-    let mut args = vec![
-        "--brain".into(),
-        brain.into(),
-        "--text".into(),
-        task.into(),
-        "--mode".into(),
-        mode.into(),
-    ];
+    let mut args: Vec<String> = vec!["--brain".into(), brain.into(), "--mode".into(), r.mode.clone()];
+    let seconds = match r.kind {
+        Kind::Text => {
+            args.extend(["--text".into(), task.into()]);
+            TASK_SECONDS
+        }
+        Kind::Talk => {
+            args.push("--voice".into());
+            TASK_SECONDS
+        }
+        Kind::Live => {
+            args.push("--live".into());
+            if !r.live_provider.trim().is_empty() {
+                args.extend(["--live-provider".into(), r.live_provider.trim().into()]);
+            }
+            if r.speak {
+                args.push("--speak".into());
+            }
+            LIVE_SECONDS
+        }
+    };
     if !private.is_empty() {
         args.extend(["--private".into(), private.trim_end_matches(".exe").into()]);
     }
-    if yes {
-        args.push("--yes".into());
+    if r.mode == "drive" {
+        args.push("--drive-consent".into());
     }
+    args.extend([
+        "--seconds".into(),
+        seconds.to_string(),
+        "--confirm".into(),
+        "ask".into(),
+        "--yes".into(),
+    ]);
     Ok(args)
+}
+
+/// The Drive warning, asked before every Drive request.
+pub fn drive_question(private: &str) -> String {
+    let scope = if private.trim().is_empty() {
+        "anywhere on your screen".to_string()
+    } else {
+        format!("in {} only", private.trim())
+    };
+    format!(
+        "Drive mode moves your pointer and types for real, {scope}, while the task runs.\n\n\
+         Do not use the mouse or keyboard meanwhile: any input of yours takes over and stops the agent. \
+         Esc twice stops everything. Risky steps (sending, deleting, paying) still ask you first.\n\n\
+         Allow Drive for this task?"
+    )
+}
+
+/// The question a `confirm-request:` line asks, or None for any other line.
+pub fn confirm_request(line: &str) -> Option<String> {
+    let rest = line.strip_prefix(freefall_client_core::runner::CONFIRM_PREFIX)?.trim();
+    let summary = rest.split(" (type yes").next().unwrap_or(rest).trim();
+    Some(format!("Freefall wants to: {summary}\n\nAllow this step?"))
 }
 
 /// The connection check's line naming where the screen, text and audio go
@@ -109,11 +193,16 @@ pub fn recipients(output: &str) -> Option<String> {
 }
 
 /// The question the tray asks before a run sends anything.
-pub fn consent_question(recipients: &str, private: &str) -> String {
-    let what = if private.trim().is_empty() {
+pub fn consent_question(recipients: &str, private: &str, kind: Kind) -> String {
+    let screen = if private.trim().is_empty() {
         "your full screen (display 1)".to_string()
     } else {
         format!("only the windows of {} (Private mode)", private.trim())
+    };
+    let what = match kind {
+        Kind::Text => screen,
+        Kind::Talk => format!("{screen}, your microphone until you press Talk again,"),
+        Kind::Live => format!("{screen}, your microphone until you stop Live,"),
     };
     format!(
         "This task shares {what} and the text of that app with the brain on this computer while it runs.\n\n\
@@ -130,6 +219,15 @@ pub fn client_exe(tray_exe: &Path) -> PathBuf {
 /// The settings file: only the planner choice (keys go to Credential Manager).
 pub fn settings_path(app_data: &Path) -> PathBuf {
     app_data.join("Freefall").join("tray-provider.txt")
+}
+
+/// The other settings, one file each: the Live model and the speech-to-text.
+pub fn live_path(app_data: &Path) -> PathBuf {
+    app_data.join("Freefall").join("tray-live.txt")
+}
+
+pub fn stt_path(app_data: &Path) -> PathBuf {
+    app_data.join("Freefall").join("tray-stt.txt")
 }
 
 #[cfg(test)]
@@ -159,35 +257,77 @@ mod tests {
         assert!(check_provider("openai: gpt").is_err());
     }
 
+    fn req(kind: Kind, task: &str, mode: &str, private: &str) -> Request {
+        Request {
+            kind,
+            task: task.into(),
+            mode: mode.into(),
+            private: private.into(),
+            live_provider: String::new(),
+            speak: false,
+        }
+    }
+
     #[test]
     fn a_task_becomes_the_clients_arguments() {
-        let a = client_args(
-            "ws://127.0.0.1:8765/v1/session",
-            " open the File menu ",
-            "dry-run",
-            "",
-            false,
-        )
-        .unwrap();
+        let a = client_args("ws://b", &req(Kind::Text, " open the File menu ", "dry-run", "")).unwrap();
         assert_eq!(
             a,
             [
                 "--brain",
-                "ws://127.0.0.1:8765/v1/session",
+                "ws://b",
+                "--mode",
+                "dry-run",
                 "--text",
                 "open the File menu",
-                "--mode",
-                "dry-run"
+                "--seconds",
+                "300",
+                "--confirm",
+                "ask",
+                "--yes"
             ]
         );
-        let b = client_args("ws://x", "t", "background", "notepad.exe", true).unwrap();
-        assert_eq!(&b[6..], ["--private", "notepad", "--yes"]);
-        assert!(client_args("ws://x", "  ", "dry-run", "", false).is_err());
+        let b = client_args("ws://b", &req(Kind::Text, "t", "background", "notepad.exe")).unwrap();
+        assert!(b.windows(2).any(|w| w == ["--private", "notepad"]));
+        assert!(client_args("ws://b", &req(Kind::Text, "  ", "dry-run", "")).is_err());
         assert!(
-            client_args("ws://x", "t", "background", "", false)
+            client_args("ws://b", &req(Kind::Text, "t", "background", ""))
                 .unwrap_err()
                 .contains("one app")
         );
+    }
+
+    #[test]
+    fn talk_live_and_drive_arguments() {
+        let talk = client_args("ws://b", &req(Kind::Talk, "", "dry-run", "")).unwrap();
+        assert!(talk.contains(&"--voice".to_string()) && !talk.contains(&"--text".to_string()));
+        let mut live = req(Kind::Live, "", "dry-run", "");
+        live.live_provider = "gemini-live:gemini-live-1".into();
+        live.speak = true;
+        let l = client_args("ws://b", &live).unwrap();
+        assert!(
+            l.windows(2)
+                .any(|w| w == ["--live-provider", "gemini-live:gemini-live-1"])
+        );
+        assert!(l.contains(&"--speak".to_string()) && l.windows(2).any(|w| w == ["--seconds", "1800"]));
+        let d = client_args("ws://b", &req(Kind::Text, "t", "drive", "notepad")).unwrap();
+        assert!(d.contains(&"--drive-consent".to_string()));
+        assert!(drive_question("notepad").contains("in notepad only"));
+        assert!(drive_question("").contains("anywhere on your screen"));
+    }
+
+    #[test]
+    fn a_confirmation_line_becomes_a_question() {
+        let line =
+            "confirm-request: press return (send) (type yes and Enter within 60 s to allow it; anything else denies)";
+        assert_eq!(
+            confirm_request(line).unwrap(),
+            "Freefall wants to: press return (send)\n\nAllow this step?"
+        );
+        assert_eq!(confirm_request("say: hi"), None);
+        assert_eq!(live_key_env("gemini-live:gemini-live-1"), Some("GEMINI_API_KEY"));
+        assert_eq!(live_key_env("openai-realtime:x"), Some("OPENAI_API_KEY"));
+        assert_eq!(live_key_env("fake"), None);
     }
 
     #[test]
@@ -196,9 +336,11 @@ mod tests {
         let r = recipients(out).unwrap();
         assert!(r.contains("Anthropic"));
         assert_eq!(recipients("connected"), None);
-        let q = consent_question(&r, "");
+        let q = consent_question(&r, "", Kind::Text);
         assert!(q.contains("full screen") && q.contains("Anthropic") && q.contains("Esc twice"));
-        assert!(consent_question(&r, "notepad").contains("only the windows of notepad"));
+        assert!(consent_question(&r, "notepad", Kind::Text).contains("only the windows of notepad"));
+        assert!(consent_question(&r, "", Kind::Talk).contains("your microphone until you press Talk again"));
+        assert!(consent_question(&r, "", Kind::Live).contains("your microphone until you stop Live"));
     }
 
     #[test]

@@ -28,10 +28,10 @@ fn main() {
 mod app {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
 
@@ -42,6 +42,7 @@ mod app {
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
     use windows::Win32::Security::Credentials::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_SPACE};
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{PCWSTR, PWSTR, w};
@@ -59,12 +60,22 @@ mod app {
     const ID_SETTINGS: usize = 3;
     const ID_QUIT: usize = 4;
     const ID_STATUS: usize = 5;
+    const ID_BRAIN_LOG: usize = 6;
     const ID_TEXT: usize = 101;
     const ID_MODE: usize = 102;
     const ID_PRIVATE: usize = 103;
     const ID_RUN: usize = 104;
     const ID_STOPBTN: usize = 105;
     const ID_LOG: usize = 106;
+    const ID_TALK: usize = 107;
+    const ID_LIVE: usize = 108;
+    const ID_SPEAK: usize = 109;
+    const ID_LIVE_PROVIDER: usize = 204;
+    const ID_LIVE_KEY: usize = 205;
+    const ID_STT: usize = 206;
+    /// Ctrl+Alt+Space: Talk (press once to talk, again to send).
+    const HOTKEY_TALK: i32 = 1;
+    const BM_GETCHECK: u32 = 0x00F0;
     const ID_PROVIDER: usize = 201;
     const ID_KEY: usize = 202;
     const ID_SAVE: usize = 203;
@@ -84,6 +95,7 @@ mod app {
         Consent {
             question: String,
             args: Vec<String>,
+            kind: t::Kind,
         },
         Done(String),
     }
@@ -99,6 +111,10 @@ mod app {
         token: Option<String>,
         status: String,
         running: Arc<Mutex<Option<Child>>>,
+        /// The running client's stdin: Enter ends a talk or Live, yes/no answers a confirmation.
+        stdin: Arc<Mutex<Option<ChildStdin>>>,
+        /// What the running client does (Talk and Live toggle their buttons).
+        active: Option<t::Kind>,
     }
 
     /// The hidden tray window, for WM_CLOSE and WM_DESTROY (which may come
@@ -145,18 +161,21 @@ mod app {
             .unwrap_or_else(std::env::temp_dir)
     }
 
-    fn load_provider() -> String {
-        std::fs::read_to_string(t::settings_path(&app_data()))
+    fn load(path: PathBuf) -> String {
+        std::fs::read_to_string(path)
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     }
 
-    fn save_provider(spec: &str) -> Result<(), String> {
-        let path = t::settings_path(&app_data());
+    fn save(path: PathBuf, value: &str) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&path, spec).map_err(|e| e.to_string())
+        std::fs::write(&path, value).map_err(|e| e.to_string())
+    }
+
+    fn load_provider() -> String {
+        load(t::settings_path(&app_data()))
     }
 
     // ---- Credential Manager: the keys, never in a file ----
@@ -237,6 +256,12 @@ mod app {
         if !provider.is_empty() {
             cmd.arg("--app-provider").arg(&provider);
         }
+        // Push to talk: the speech-to-text the user named (a hosted one needs
+        // its key; whisper:small and friends run here once downloaded).
+        let stt = load(t::stt_path(&app_data()));
+        if !stt.is_empty() {
+            cmd.arg("--stt").arg(&stt);
+        }
         for env in t::KEY_ENVS {
             if let Some(key) = read_key(env) {
                 cmd.env(env, key);
@@ -268,7 +293,7 @@ mod app {
         let exe = std::env::current_exe().unwrap_or_default();
         let mut cmd = Command::new(t::client_exe(&exe));
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.env_remove(owner::TOKEN_ENV).env_remove(owner::BRAIN_ENV);
@@ -288,6 +313,7 @@ mod app {
         token: Option<String>,
         args: Vec<String>,
         private: String,
+        kind: t::Kind,
     ) {
         std::thread::spawn(move || {
             let out = client(&["--brain".into(), url.clone()], &token, &url).output();
@@ -296,8 +322,9 @@ mod app {
                     let text = String::from_utf8_lossy(&o.stdout).to_string();
                     let who = t::recipients(&text).unwrap_or_else(|| "The brain named no hosted service.".into());
                     Event::Consent {
-                        question: t::consent_question(&who, &private),
+                        question: t::consent_question(&who, &private, kind),
                         args,
+                        kind,
                     }
                 }
                 Ok(o) => Event::Done(format!(
@@ -318,12 +345,14 @@ mod app {
         token: Option<String>,
         args: Vec<String>,
         slot: Arc<Mutex<Option<Child>>>,
+        input: Arc<Mutex<Option<ChildStdin>>>,
     ) {
         std::thread::spawn(move || {
             let mut child = match client(&args, &token, &url).spawn() {
                 Ok(c) => c,
                 Err(e) => return post(hwnd, Event::Done(format!("cannot start the client: {e}")), &send),
             };
+            *input.lock().unwrap() = child.stdin.take();
             let out = child.stdout.take();
             let err = child.stderr.take();
             *slot.lock().unwrap() = Some(child);
@@ -347,6 +376,7 @@ mod app {
                 .take()
                 .and_then(|mut c| c.wait().ok())
                 .and_then(|s| s.code());
+            input.lock().unwrap().take();
             let done = match code {
                 Some(0) => "Done.".to_string(),
                 Some(1) => "Stopped (the brain stopped the task, time ran out, or it failed: see above).".into(),
@@ -453,7 +483,17 @@ mod app {
         unsafe {
             let st = WINDOW_STYLE(0);
             let edit = WINDOW_STYLE((ES_AUTOHSCROLL as u32) | WS_BORDER.0 | WS_TABSTOP.0);
-            control(hwnd, w!("STATIC"), "What should Freefall do?", st, 12, 12, 520, 18, 0);
+            control(
+                hwnd,
+                w!("STATIC"),
+                "What should Freefall do? Type it and Run, or press Talk (Ctrl+Alt+Space) and say it.",
+                st,
+                12,
+                12,
+                520,
+                18,
+                0,
+            );
             control(hwnd, w!("EDIT"), "", edit, 12, 32, 520, 24, ID_TEXT);
             control(hwnd, w!("STATIC"), "Mode", st, 12, 66, 250, 18, 0);
             let mode = control(
@@ -508,6 +548,39 @@ mod app {
             );
             control(
                 hwnd,
+                w!("BUTTON"),
+                "Talk",
+                WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
+                640,
+                32,
+                100,
+                26,
+                ID_TALK,
+            );
+            control(
+                hwnd,
+                w!("BUTTON"),
+                "Live",
+                WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
+                640,
+                84,
+                100,
+                26,
+                ID_LIVE,
+            );
+            control(
+                hwnd,
+                w!("BUTTON"),
+                "Speak (Live voice)",
+                WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+                640,
+                116,
+                110,
+                20,
+                ID_SPEAK,
+            );
+            control(
+                hwnd,
                 w!("STATIC"),
                 "Starting the brain...",
                 st,
@@ -524,7 +597,7 @@ mod app {
                 WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32) | WS_BORDER | WS_VSCROLL,
                 12,
                 142,
-                620,
+                728,
                 250,
                 ID_LOG,
             );
@@ -571,11 +644,77 @@ mod app {
             );
             control(
                 hwnd,
+                w!("STATIC"),
+                "Live model (optional), e.g. gemini-live:gemini-live-1 or openai-realtime:gpt-realtime",
+                st,
+                12,
+                120,
+                520,
+                18,
+                0,
+            );
+            control(
+                hwnd,
+                w!("EDIT"),
+                &load(t::live_path(&app_data())),
+                edit,
+                12,
+                140,
+                520,
+                24,
+                ID_LIVE_PROVIDER,
+            );
+            control(
+                hwnd,
+                w!("STATIC"),
+                "API key for the Live model's company (Credential Manager; empty keeps the saved one)",
+                st,
+                12,
+                174,
+                520,
+                18,
+                0,
+            );
+            control(
+                hwnd,
+                w!("EDIT"),
+                "",
+                WINDOW_STYLE(edit.0 | ES_PASSWORD as u32),
+                12,
+                194,
+                520,
+                24,
+                ID_LIVE_KEY,
+            );
+            control(
+                hwnd,
+                w!("STATIC"),
+                "Speech-to-text for Talk (optional): whisper:small on this computer, or openai:gpt-4o-mini-transcribe",
+                st,
+                12,
+                228,
+                520,
+                18,
+                0,
+            );
+            control(
+                hwnd,
+                w!("EDIT"),
+                &load(t::stt_path(&app_data())),
+                edit,
+                12,
+                248,
+                520,
+                24,
+                ID_STT,
+            );
+            control(
+                hwnd,
                 w!("BUTTON"),
                 "Save and restart the brain",
                 WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
                 12,
-                122,
+                286,
                 220,
                 28,
                 ID_SAVE,
@@ -593,6 +732,7 @@ mod app {
             let stop = if running { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(menu, stop, ID_STOP, w!("Stop task"));
             let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings..."));
+            let _ = AppendMenuW(menu, MF_STRING, ID_BRAIN_LOG, w!("Show brain log"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit Freefall"));
             let mut pt = POINT::default();
@@ -634,8 +774,42 @@ mod app {
         }
     }
 
-    fn on_run(app: &mut App) {
+    /// One line to the running client: Enter ends a talk or Live, yes/no answers a confirmation.
+    fn tell_client(app: &App, line: &str) -> bool {
+        let mut slot = app.stdin.lock().unwrap();
+        let Some(input) = slot.as_mut() else { return false };
+        writeln!(input, "{line}").and_then(|_| input.flush()).is_ok()
+    }
+
+    fn set_buttons(app: &App) {
+        let (talk, live) = match app.active {
+            Some(t::Kind::Talk) => ("Send", "Live"),
+            Some(t::Kind::Live) => ("Talk", "Stop Live"),
+            _ => ("Talk", "Live"),
+        };
+        set_text(item(app.task, ID_TALK), talk);
+        set_text(item(app.task, ID_LIVE), live);
+    }
+
+    fn ask(owner: HWND, question: &str, style: MESSAGEBOX_STYLE) -> bool {
+        let q = wide(question);
+        unsafe { MessageBoxW(Some(owner), PCWSTR(q.as_ptr()), w!("Freefall"), style) == IDYES }
+    }
+
+    /// Run, Talk or Live. Pressing Talk or Live again while it runs sends
+    /// Enter to the client: the talk is sent, Live stops.
+    fn start_request(app: &mut App, kind: t::Kind) {
         if app.running.lock().unwrap().is_some() {
+            if kind != t::Kind::Text && app.active == Some(kind) {
+                tell_client(app, "");
+                if kind == t::Kind::Talk {
+                    append_log(app.task, "Sent; transcribing.");
+                    set_status(app, "Transcribing what you said...");
+                    app.active = None; // a second press does nothing more
+                    set_buttons(app);
+                }
+                return;
+            }
             return append_log(app.task, "A task is running: stop it first.");
         }
         let Some(url) = app.url.clone() else {
@@ -645,20 +819,46 @@ mod app {
         let private = text_of(item(app.task, ID_PRIVATE));
         let sel = unsafe { SendMessageW(item(app.task, ID_MODE), CB_GETCURSEL, None, None) }.0;
         let mode = t::MODES.get(sel.max(0) as usize).map(|m| m.1).unwrap_or("dry-run");
-        match t::client_args(&url, &task, mode, &private, true) {
-            Err(e) => append_log(app.task, &e),
-            Ok(args) => {
-                append_log(app.task, &format!("> {task}"));
-                check_then_ask(
-                    app.tray.0 as isize,
-                    app.send.clone(),
-                    url,
-                    app.token.clone(),
-                    args,
-                    private,
-                );
-            }
+        let speak = unsafe { SendMessageW(item(app.task, ID_SPEAK), BM_GETCHECK, None, None) }.0 == 1;
+        let request = t::Request {
+            kind,
+            task: task.clone(),
+            mode: mode.to_string(),
+            private: private.clone(),
+            live_provider: load(t::live_path(&app_data())),
+            speak,
+        };
+        let args = match t::client_args(&url, &request) {
+            Ok(a) => a,
+            Err(e) => return append_log(app.task, &e),
+        };
+        // Drive: its own question, every time, before the recipients'.
+        if mode == "drive"
+            && !ask(
+                app.task,
+                &t::drive_question(&private),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        {
+            return append_log(app.task, "Drive not allowed: nothing started.");
         }
+        append_log(
+            app.task,
+            &match kind {
+                t::Kind::Text => format!("> {task}"),
+                t::Kind::Talk => "> (talk)".into(),
+                t::Kind::Live => "> (Live)".into(),
+            },
+        );
+        check_then_ask(
+            app.tray.0 as isize,
+            app.send.clone(),
+            url,
+            app.token.clone(),
+            args,
+            private,
+            kind,
+        );
     }
 
     fn on_save(app: &mut App) {
@@ -676,8 +876,26 @@ mod app {
             }
             set_text(item(app.settings, ID_KEY), "");
         }
-        if let Err(e) = save_provider(&spec) {
-            return error_box(&format!("Cannot save the settings: {e}"));
+        let live = text_of(item(app.settings, ID_LIVE_PROVIDER)).trim().to_string();
+        let live_key = text_of(item(app.settings, ID_LIVE_KEY));
+        if !live_key.trim().is_empty() {
+            let Some(env) = t::live_key_env(&live) else {
+                return error_box("Name the Live model first: its key is saved for that company.");
+            };
+            if let Err(e) = write_key(env, live_key.trim()) {
+                return error_box(&e);
+            }
+            set_text(item(app.settings, ID_LIVE_KEY), "");
+        }
+        let stt = text_of(item(app.settings, ID_STT)).trim().to_string();
+        for (path, value) in [
+            (t::settings_path(&app_data()), spec.as_str()),
+            (t::live_path(&app_data()), live.as_str()),
+            (t::stt_path(&app_data()), stt.as_str()),
+        ] {
+            if let Err(e) = save(path, value) {
+                return error_box(&format!("Cannot save the settings: {e}"));
+            }
         }
         unsafe {
             let _ = ShowWindow(app.settings, SW_HIDE);
@@ -711,19 +929,33 @@ mod app {
                 set_status(app, "No brain: see the log, fix Settings, then Save.");
                 show(app.task);
             }
-            Event::Line(l) => append_log(app.task, &l),
-            Event::Consent { question, args } => {
-                let q = wide(&question);
-                let yes = unsafe {
-                    MessageBoxW(
-                        Some(app.task),
-                        PCWSTR(q.as_ptr()),
-                        w!("Freefall"),
-                        MB_YESNO | MB_ICONQUESTION,
-                    )
-                };
-                if yes == IDYES {
-                    set_status(app, "Running. Esc twice stops everything.");
+            Event::Line(l) => {
+                append_log(app.task, &l);
+                // A confirmation: only the user's Yes allows the step; No is the default.
+                if let Some(question) = t::confirm_request(&l) {
+                    show(app.task);
+                    let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
+                    let yes = ask(app.task, &question, style);
+                    if !tell_client(app, if yes { "yes" } else { "no" }) {
+                        append_log(app.task, "The task ended before the answer.");
+                    }
+                    unsafe {
+                        let _ = PostMessageW(Some(app.tray), WM_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            Event::Consent { question, args, kind } => {
+                if ask(app.task, &question, MB_YESNO | MB_ICONQUESTION) {
+                    set_status(
+                        app,
+                        match kind {
+                            t::Kind::Talk => "Listening: speak, then press Send (or Ctrl+Alt+Space).",
+                            t::Kind::Live => "Live: talk to it; Stop Live or Esc twice ends it.",
+                            t::Kind::Text => "Running. Esc twice stops everything.",
+                        },
+                    );
+                    app.active = Some(kind);
+                    set_buttons(app);
                     let url = app.url.clone().unwrap_or_default();
                     run_task(
                         app.tray.0 as isize,
@@ -732,6 +964,7 @@ mod app {
                         app.token.clone(),
                         args,
                         app.running.clone(),
+                        app.stdin.clone(),
                     );
                 } else {
                     append_log(app.task, "Not started: nothing was shared.");
@@ -743,6 +976,8 @@ mod app {
             }
             Event::Done(s) => {
                 append_log(app.task, &s);
+                app.active = None;
+                set_buttons(app);
                 set_status(app, "Ready. Esc twice stops a task.");
             }
         }
@@ -774,8 +1009,21 @@ mod app {
                 with_app(|a| match id {
                     ID_TASK => show(a.task),
                     ID_SETTINGS => show(a.settings),
+                    ID_BRAIN_LOG => {
+                        let lines = a.brain.as_ref().map(|b| b.recent(40)).unwrap_or_default();
+                        append_log(a.task, "--- brain log (last lines) ---");
+                        for l in &lines {
+                            append_log(a.task, &format!("brain: {l}"));
+                        }
+                        if lines.is_empty() {
+                            append_log(a.task, "(this tray did not start the brain, or it printed nothing)");
+                        }
+                        show(a.task);
+                    }
                     ID_STOP | ID_STOPBTN => stop_task(a),
-                    ID_RUN => on_run(a),
+                    ID_RUN => start_request(a, t::Kind::Text),
+                    ID_TALK => start_request(a, t::Kind::Talk),
+                    ID_LIVE => start_request(a, t::Kind::Live),
                     ID_SAVE => on_save(a),
                     ID_QUIT => {
                         stop_task(a);
@@ -785,6 +1033,10 @@ mod app {
                     }
                     _ => {}
                 });
+                LRESULT(0)
+            }
+            WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => {
+                with_app(|a| start_request(a, t::Kind::Talk));
                 LRESULT(0)
             }
             // The task and settings windows hide instead of closing.
@@ -851,10 +1103,10 @@ mod app {
             )
             .map_err(|e| e.to_string())?;
             TRAY_HWND.store(tray.0 as isize, std::sync::atomic::Ordering::Relaxed);
-            let task = top_window(w!("FreefallTray"), w!("Freefall task"), 660, 440).map_err(|e| e.to_string())?;
+            let task = top_window(w!("FreefallTray"), w!("Freefall task"), 780, 440).map_err(|e| e.to_string())?;
             build_task(task);
             let settings =
-                top_window(w!("FreefallTray"), w!("Freefall settings"), 560, 200).map_err(|e| e.to_string())?;
+                top_window(w!("FreefallTray"), w!("Freefall settings"), 560, 370).map_err(|e| e.to_string())?;
             build_settings(settings);
 
             let mut nid = icon_data(tray);
@@ -879,12 +1131,25 @@ mod app {
                     token: None,
                     status: "Starting the brain...".into(),
                     running: Arc::new(Mutex::new(None)),
+                    stdin: Arc::new(Mutex::new(None)),
+                    active: None,
                 })
             });
             append_log(
                 task,
-                "Freefall for Windows (preview). Tasks run in the mode you pick; Drive (real clicks and typing) is not offered yet.",
+                "Freefall for Windows (preview). Type a task and Run, or Talk (Ctrl+Alt+Space) and say it, or start Live. \
+                 Drive (real clicks and keys) asks you first; risky steps ask again.",
             );
+            if RegisterHotKey(
+                Some(task),
+                HOTKEY_TALK,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_SPACE.0 as u32,
+            )
+            .is_err()
+            {
+                append_log(task, "Ctrl+Alt+Space is taken by another program: use the Talk button.");
+            }
             show(task);
             let _ = UpdateWindow(task);
             start_brain(tray.0 as isize, send);

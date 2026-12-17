@@ -613,3 +613,27 @@ fn drive_session_clicks_and_types_with_send_input() {
         .expect("the fixture saw no press");
     assert_eq!(pressed, "pressed name=hello drive");
 }
+
+/// Drive's `open` goes through the Windows shell: the fixture app, opened by
+/// its path, shows its window.
+#[test]
+fn open_launches_through_the_shell() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let how = win::open::open(env!("CARGO_BIN_EXE_freefall-fixture")).unwrap();
+    assert_eq!(how, "shell-open");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &target.pid.to_string()])
+        .output();
+    assert!(win::open::open("cmd").is_err(), "a script host is never opened");
+}

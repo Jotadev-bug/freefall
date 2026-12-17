@@ -60,6 +60,8 @@ impl ClientConfig {
 
 /// Asks the user about one confirmation; true only for an explicit yes.
 pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+/// Opens an app, a folder or a URL by name (the OS shell); returns how.
+pub type Opener = Box<dyn FnMut(&str) -> Result<String, String>>;
 
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
@@ -167,6 +169,8 @@ pub struct Client<T: Transport> {
     speaker: Option<crate::voice::AudioSink>,
     /// Sequence number of the next `audio_in` frame.
     audio_seq: u32,
+    /// The OS launcher for `open` lines (Drive only).
+    opener: Option<Opener>,
 }
 
 impl<T: Transport> Client<T> {
@@ -199,7 +203,13 @@ impl<T: Transport> Client<T> {
             confirmer: None,
             speaker: None,
             audio_seq: 0,
+            opener: None,
         }
+    }
+
+    /// Let `open` lines launch apps, folders and URLs (Drive mode only).
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = Some(opener);
     }
 
     /// Ask the user about confirmations instead of answering from the policy.
@@ -718,7 +728,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -728,7 +738,15 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        // Opening brings the app to the front: Background must never take
+        // the foreground (#747), so only Drive opens.
+        if self.cfg.mode != Mode::Drive {
+            return Err("background_focus: opening an app takes the foreground; use Drive mode".into());
+        }
+        match self.opener.as_mut() {
+            Some(open) => open(name).map(|how| json!({ "via": how })),
+            None => Err("bad_command: this client cannot open apps or folders yet".into()),
+        }
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

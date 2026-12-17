@@ -161,6 +161,8 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
             None
         },
         control: None,
+        // open lines in Drive: the Windows shell.
+        opener: Some(Box::new(win::open::open)),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }

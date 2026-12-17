@@ -238,6 +238,8 @@ pub struct RunHooks {
     pub speaker: Option<AudioSink>,
     /// Lines from the launcher. None: stdin, read once a run needs it.
     pub control: Option<Control>,
+    /// Launches apps, folders and URLs for `open` lines in Drive mode.
+    pub opener: Option<crate::session::Opener>,
 }
 
 impl RunHooks {
@@ -252,6 +254,7 @@ impl RunHooks {
             mic: None,
             speaker: None,
             control: None,
+            opener: None,
         }
     }
 }
@@ -355,6 +358,9 @@ pub fn run_with_output(
     {
         c.set_speaker(play);
     }
+    if let Some(open) = hooks.opener.take() {
+        c.set_opener(open);
+    }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -396,7 +402,13 @@ pub fn run_with_output(
         if c.stopped() {
             Ok(())
         } else {
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output)
+            wait_for_task(
+                &mut c,
+                Duration::from_secs(a.seconds),
+                || start.elapsed(),
+                &mut output,
+                a.voice.is_some(),
+            )
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -624,9 +636,11 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     output: &mut impl FnMut(String),
+    spoken: bool,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     let mut title = String::new();
+    let mut label = String::new();
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -641,6 +655,16 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
+            Some(BrainEvent::Label(l)) if l.label != label => {
+                label = l.label.clone();
+                output(format!("state: {label}"));
+                // A spoken "stop" (in any language) stops like Esc twice and
+                // starts nothing: the brain goes back to Paused before any task.
+                if spoken && title.is_empty() && label == "Paused" {
+                    output("voice: heard \"stop\"; nothing started".into());
+                    return Ok(());
+                }
+            }
             Some(BrainEvent::TaskUpdated(t)) => {
                 // What the brain understood (a spoken task's transcript, for one).
                 if !t.title.is_empty() && t.title != title {
@@ -1082,7 +1106,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {});
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -1118,7 +1142,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {});
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
